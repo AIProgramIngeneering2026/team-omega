@@ -64,6 +64,8 @@ paths:
         код оборудования просто не даёт совпадений. Пустая выдача — 200
         с rooms: [], без ошибки. Порядок результатов — по id по возрастанию.
         Поиск не гарантирует доступность при последующем создании Job.
+        По умолчанию выдаётся не более 1000 аудиторий. Клиент может указать
+        limit от 1 до 1000; каталог и результат никогда не возвращаются целиком.
         Неверный интервал, время без смещения или начало в прошлом — 422
         VALIDATION_ERROR с соответствующим полем; Job не создаётся.
         Недоступное расписание не превращается в успешную пустую выдачу.
@@ -78,6 +80,7 @@ paths:
               end_at: '2026-11-20T15:00:00+05:00'
               participants: 25
               equipment: [projector]
+              limit: 100
       responses:
         '200':
           description: Подходящие свободные аудитории, включая пустой список.
@@ -471,6 +474,12 @@ components:
         participants:
           type: integer
           minimum: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 1000
+          description: Максимум результатов поиска; по умолчанию 1000.
         equipment:
           type: array
           maxItems: 100
@@ -507,6 +516,7 @@ components:
       properties:
         rooms:
           type: array
+          maxItems: 1000
           items:
             $ref: '#/components/schemas/Room'
     CreateJobRequest:

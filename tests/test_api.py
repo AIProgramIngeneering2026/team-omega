@@ -1,13 +1,21 @@
+import asyncio
+import sqlite3
+import tempfile
 import unittest
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
+import httpx
 
 from omega_rooms.api import create_app
-from omega_rooms.job import BookingRequest, JobState
+from omega_rooms.dispatcher import Dispatcher, Registry
+from omega_rooms.job import BookingRequest, DomainError, Interval, JobState
+from omega_rooms.migrate import migrate
 from omega_rooms.repository import Room
+from omega_rooms.sqlite_repository import SQLiteRepository
+from omega_rooms.tools import BookingTool, InMemorySchedule
 from omega_rooms.tools import RoomSearchResult
 
 
@@ -25,11 +33,14 @@ class FakeDispatcher:
     def __init__(self):
         self.job = FakeJob(uuid4(), BookingRequest("A-301", "start", "end"))
         self.created = True
+        self.rooms = (Room("A-301", "А-301", 30, ("projector",)),)
 
     def execute(self, operation, params):
         self.operation = operation
         self.params = params
-        return RoomSearchResult((Room("A-301", "А-301", 30, ("projector",)),))
+        if hasattr(self, "unexpected_error"):
+            raise self.unexpected_error
+        return RoomSearchResult(self.rooms)
 
     def book_with_status(self, operation, owner, key, request):
         self.operation, self.owner, self.key = operation, owner, key
@@ -47,10 +58,35 @@ class FakeDispatcher:
         return self.job
 
 
+class ASGITestClient:
+    """Synchronous facade over HTTPX ASGITransport for the unittest suite."""
+
+    def __init__(self, app, *, raise_server_exceptions=True):
+        self.app = app
+        self.raise_server_exceptions = raise_server_exceptions
+
+    def request(self, method, url, **kwargs):
+        async def send():
+            transport = httpx.ASGITransport(
+                app=self.app,
+                raise_app_exceptions=self.raise_server_exceptions,
+            )
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.request(method, url, **kwargs)
+
+        return asyncio.run(send())
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+
 class ApiTests(unittest.TestCase):
     def setUp(self):
         self.dispatcher = FakeDispatcher()
-        self.client = TestClient(create_app(self.dispatcher, {"test-token": "user-1"}))
+        self.client = ASGITestClient(create_app(self.dispatcher, {"test-token": "user-1"}))
         self.headers = {"Authorization": "Bearer test-token"}
 
     def test_search_routes_to_dispatcher(self):
@@ -87,6 +123,175 @@ class ApiTests(unittest.TestCase):
         response = self.client.get(f"/jobs/{self.dispatcher.job.id}")
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["code"], "UNAUTHORIZED")
+
+    def test_http_errors_share_the_safe_error_envelope(self):
+        cases = (
+            ("GET", "/missing", {}, 404, "ROUTE_NOT_FOUND"),
+            ("GET", "/jobs", self.headers, 405, "METHOD_NOT_ALLOWED"),
+            ("GET", f"/jobs/{self.dispatcher.job.id}", {}, 401, "UNAUTHORIZED"),
+        )
+        for method, path, headers, status, code in cases:
+            with self.subTest(code=code):
+                response = self.client.request(method, path, headers=headers)
+                body = response.json()
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(set(body), {"code", "message", "details"})
+                self.assertEqual(body["code"], code)
+                self.assertTrue(body["message"])
+                self.assertTrue(body["details"])
+                self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_unexpected_errors_do_not_leak_internal_details(self):
+        dispatcher = FakeDispatcher()
+        dispatcher.unexpected_error = RuntimeError("/srv/omega/secret.sql: SELECT * FROM jobs")
+        client = ASGITestClient(
+            create_app(dispatcher, {"test-token": "user-1"}), raise_server_exceptions=False,
+        )
+
+        response = client.post("/rooms/search", headers=self.headers, json={
+            "start_at": "2026-12-01T10:00:00Z",
+            "end_at": "2026-12-01T11:00:00Z",
+            "participants": 10,
+            "equipment": ["projector"],
+        })
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(set(response.json()), {"code", "message", "details"})
+        self.assertEqual(response.json()["code"], "INTERNAL_ERROR")
+        self.assertNotIn("secret.sql", response.text)
+        self.assertNotIn("SELECT", response.text)
+
+    def test_search_response_is_capped_at_1000_rooms(self):
+        self.dispatcher.rooms = tuple(
+            Room(f"R-{index:04}", f"Room {index}", 30, ("projector",))
+            for index in range(1001)
+        )
+        response = self.client.post("/rooms/search", headers=self.headers, json={
+            "start_at": "2026-12-01T10:00:00Z",
+            "end_at": "2026-12-01T11:00:00Z",
+            "participants": 10,
+            "equipment": ["projector"],
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["rooms"]), 1000)
+
+    def test_search_rejects_client_supplied_job_state(self):
+        response = self.client.post("/rooms/search", headers=self.headers, json={
+            "start_at": "2026-12-01T10:00:00Z",
+            "end_at": "2026-12-01T11:00:00Z",
+            "participants": 10,
+            "equipment": ["projector"],
+            "state": "confirmed",
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["code"], "VALIDATION_ERROR")
+
+    def test_search_rejects_nonpositive_participants(self):
+        response = self.client.post("/rooms/search", headers=self.headers, json={
+            "start_at": "2026-12-01T10:00:00Z",
+            "end_at": "2026-12-01T11:00:00Z",
+            "participants": 0,
+            "equipment": [],
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["details"][0]["field"], "participants")
+
+
+class SQLiteApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database = Path(self.temp_dir.name) / "omega.sqlite3"
+        migrate(self.database)
+        migrate(self.database)
+        self.repository = SQLiteRepository(self.database)
+        self.room = Room("A-301", "А-301", 30, ("projector",))
+        self.repository.upsert_rooms((self.room,))
+        registry = Registry([BookingTool(self.repository, InMemorySchedule())])
+        dispatcher = Dispatcher(self.repository, registry)
+        self.client = ASGITestClient(create_app(
+            dispatcher, {"alice-token": "alice", "bob-token": "bob"},
+        ))
+        self.alice = {"Authorization": "Bearer alice-token"}
+        self.bob = {"Authorization": "Bearer bob-token"}
+        self.booking = {
+            "room_id": self.room.id,
+            "start_at": "2030-06-01T10:00:00Z",
+            "end_at": "2030-06-01T11:00:00Z",
+        }
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_migrations_apply_to_empty_database_and_are_repeatable(self):
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT version FROM schema_migrations").fetchall(), [(1,)])
+            self.assertIsNotNone(connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'",
+            ).fetchone())
+
+    def test_job_lifecycle_and_owner_isolation_through_http_api(self):
+        created = self.client.post(
+            "/jobs", headers={**self.alice, "Idempotency-Key": "lifecycle"}, json=self.booking,
+        )
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["state"], "confirmed")
+        job_id = created.json()["id"]
+
+        fetched = self.client.get(f"/jobs/{job_id}", headers=self.alice)
+        hidden_from_other_owner = self.client.get(f"/jobs/{job_id}", headers=self.bob)
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.json()["state"], "confirmed")
+        self.assertEqual(hidden_from_other_owner.status_code, 404)
+        self.assertEqual(hidden_from_other_owner.json()["code"], "JOB_NOT_FOUND")
+
+    def test_same_key_replays_without_creating_a_second_job(self):
+        first = self.client.post(
+            "/jobs", headers={**self.alice, "Idempotency-Key": "one-click"}, json=self.booking,
+        )
+        replay = self.client.post(
+            "/jobs", headers={**self.alice, "Idempotency-Key": "one-click"}, json=self.booking,
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["id"], first.json()["id"])
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1)
+
+    def test_same_key_with_different_body_returns_conflict(self):
+        first = self.client.post(
+            "/jobs", headers={**self.alice, "Idempotency-Key": "reused"}, json=self.booking,
+        )
+        changed = {**self.booking, "room_id": "A-302"}
+        replay = self.client.post(
+            "/jobs", headers={**self.alice, "Idempotency-Key": "reused"}, json=changed,
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()["code"], "IDEMPOTENCY_KEY_REUSED")
+
+    def test_confirmation_transaction_rolls_back_state_and_interval_together(self):
+        request = BookingRequest("A-301", "2030-06-01T10:00:00Z", "2030-06-01T11:00:00Z")
+        job, _ = self.repository.claim("alice", "rollback", request, lambda: datetime.now(timezone.utc))
+        self.repository.start(job.id)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("""
+                CREATE TRIGGER reject_job_update BEFORE UPDATE ON jobs
+                BEGIN SELECT RAISE(ABORT, 'injected update failure'); END
+            """)
+
+        interval = Interval(
+            datetime(2030, 6, 1, 10, tzinfo=timezone.utc),
+            datetime(2030, 6, 1, 11, tzinfo=timezone.utc),
+        )
+        with self.assertLogs("omega_rooms.sqlite_repository", level="ERROR"):
+            with self.assertRaises(DomainError) as caught:
+                self.repository.confirm(job.id, interval)
+        self.assertEqual(caught.exception.code, "STORAGE_UNAVAILABLE")
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT state, interval_start, interval_end FROM jobs WHERE id = ?", (str(job.id),),
+            ).fetchone()
+        self.assertEqual(row, ("checking", None, None))
 
 
 if __name__ == "__main__":

@@ -179,12 +179,15 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
         owner(request)
         body = await _json_object(request)
         fields = {"start_at", "end_at", "participants", "equipment"}
-        _fields(body, fields, fields)
+        _fields(body, fields, fields | {"limit"})
         start = _string(body, "start_at", 64, nonempty=False)
         end = _string(body, "end_at", 64, nonempty=False)
         participants = body["participants"]
         if type(participants) is not int or participants < 1:
             raise _bad_request("participants", "Требуется целое число не меньше 1")
+        limit = body.get("limit", 1000)
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise _bad_request("limit", "Требуется целое число от 1 до 1000")
         equipment = body["equipment"]
         if not isinstance(equipment, list) or len(equipment) > 100:
             raise _bad_request("equipment", "Требуется список не более чем из 100 кодов")
@@ -197,7 +200,7 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
         )
         return {"rooms": [
             {"id": room.id, "name": room.name, "capacity": room.capacity, "equipment": list(room.equipment)}
-            for room in result.rooms
+            for room in result.rooms[:limit]
         ]}
 
     @app.post("/jobs")
