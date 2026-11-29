@@ -9,7 +9,7 @@ from threading import Lock
 from typing import Callable, Iterable, Iterator
 from uuid import UUID, uuid4
 
-from .job import BookingRequest, DomainError, Error, ErrorDetail, Interval, Job, JobState, error
+from .job import BookingRequest, DomainError, Error, ErrorDetail, Interval, Job, JobState, error, utc_now
 from .repository import Room
 
 
@@ -40,6 +40,8 @@ def _read_job(row: sqlite3.Row) -> Job:
         UUID(row["id"]), row["owner_id"], row["idempotency_key"],
         BookingRequest(row["room_id"], row["request_start_at"], row["request_end_at"]),
         JobState(row["state"]), interval, outcome_error,
+        created_at=datetime.fromisoformat(row["created_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
     )
 
 
@@ -75,7 +77,7 @@ class SQLiteRepository:
         connection.execute(
             """
             UPDATE jobs
-            SET state = ?, interval_start = ?, interval_end = ?, outcome_error = ?
+            SET state = ?, interval_start = ?, interval_end = ?, outcome_error = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -83,6 +85,7 @@ class SQLiteRepository:
                 _timestamp(interval.start) if interval else None,
                 _timestamp(interval.end) if interval else None,
                 json.dumps(asdict(job.error), ensure_ascii=False) if job.error else None,
+                _timestamp(job.updated_at),
                 str(job.id),
             ),
         )
@@ -111,15 +114,20 @@ class SQLiteRepository:
                         ))
                     return self._complete_if_due(connection, job, clock()), False
 
-                job = Job(uuid4(), owner, key, request)
+                now = utc_now()
+                job = Job(uuid4(), owner, key, request, created_at=now, updated_at=now)
                 connection.execute(
                     """
                     INSERT INTO jobs (
-                        id, owner_id, idempotency_key, room_id, request_start_at, request_end_at, state
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        id, owner_id, idempotency_key, room_id, request_start_at,
+                        request_end_at, state, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (str(job.id), owner, key, request.room_id, request.start_at,
-                     request.end_at, job.state.value),
+                    (
+                        str(job.id), owner, key, request.room_id, request.start_at,
+                        request.end_at, job.state.value,
+                        _timestamp(job.created_at), _timestamp(job.updated_at),
+                    ),
                 )
             self._active.add(job.id)
             return job, True

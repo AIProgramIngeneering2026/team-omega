@@ -1,9 +1,9 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Iterable, Protocol, TypeVar
 from uuid import UUID
 
-from .job import BookingRequest, DomainError, Error, Job, JobState, error
+from .job import BookingRequest, DomainError, Error, Job, JobState, error, utc_now
 from .repository import Repository
 
 
@@ -47,10 +47,6 @@ class Rejection:
 @dataclass(frozen=True)
 class Failure:
     reason: Error
-
-
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 class Dispatcher:
