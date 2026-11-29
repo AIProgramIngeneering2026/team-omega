@@ -5,7 +5,7 @@ from threading import Lock
 from typing import Callable, Iterable, Protocol
 from uuid import UUID, uuid4
 
-from .job import BookingRequest, DomainError, Error, Interval, Job, JobState, error
+from .job import BookingRequest, DomainError, Error, Interval, Job, JobState, error, utc_now
 
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,8 @@ class InMemoryRepository:
                     ))
                 return self._save(job.complete_if_due(clock())), False
 
-            job = self._save(Job(uuid4(), owner, key, request))
+            now = utc_now()
+            job = self._save(Job(uuid4(), owner, key, request, created_at=now, updated_at=now))
             self._keys[owner, key] = job.id
             self._active.add(job.id)
             return job, True

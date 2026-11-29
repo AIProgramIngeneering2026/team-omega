@@ -1,17 +1,20 @@
 """HTTP API for Omega Rooms. Domain decisions remain in Dispatcher and Job."""
 
+import asyncio
 import json
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Mapping
 from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .dispatcher import Dispatcher
-from .job import BookingRequest, DomainError, Error, error
+from .job import BookingRequest, DomainError, Error, Job, error
 from .tools import RoomSearchResult, SearchRequest
 
 
@@ -52,17 +55,11 @@ def _status_for(code: str) -> int:
     return 500
 
 
-def _timestamp(job: object, name: str, fallback: datetime) -> str:
-    value = getattr(job, name, None) or fallback
-    if isinstance(value, str):
-        return value[:-6] + "Z" if value.endswith("+00:00") else value
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+def _timestamp(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _job_body(job: object) -> dict[str, object]:
-    now = datetime.now(timezone.utc)
+def _job_body(job: Job) -> dict[str, object]:
     request = job.request
     body: dict[str, object] = {
         "id": str(job.id),
@@ -70,8 +67,8 @@ def _job_body(job: object) -> dict[str, object]:
         "start_at": request.start_at,
         "end_at": request.end_at,
         "state": job.state.value,
-        "created_at": _timestamp(job, "created_at", now),
-        "updated_at": _timestamp(job, "updated_at", now),
+        "created_at": _timestamp(job.created_at),
+        "updated_at": _timestamp(job.updated_at),
     }
     if job.error is not None:
         body["error"] = _error_body(job.error)
@@ -118,7 +115,33 @@ def _string(body: dict[str, object], field: str, maximum: int, *, nonempty: bool
 
 def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastAPI:
     """Build an API app around an existing dispatcher and pre-issued bearer tokens."""
-    app = FastAPI(title="Omega Rooms API", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await run_in_threadpool(dispatcher.recover)
+        stopping = asyncio.Event()
+
+        async def recover_periodically() -> None:
+            while not stopping.is_set():
+                try:
+                    await asyncio.wait_for(stopping.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    try:
+                        await run_in_threadpool(dispatcher.recover)
+                    except DomainError as exc:
+                        if exc.code != "STORAGE_UNAVAILABLE":
+                            raise
+
+        recovery = asyncio.create_task(recover_periodically())
+        try:
+            yield
+        finally:
+            stopping.set()
+            await recovery
+
+    app = FastAPI(
+        title="Omega Rooms API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
+    )
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):

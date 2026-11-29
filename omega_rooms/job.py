@@ -1,7 +1,11 @@
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum
 from uuid import UUID
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,8 @@ class Job:
     state: JobState = JobState.CREATED
     interval: Interval | None = None
     error: Error | None = None
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
 
     def _require_state(self, source: JobState, target: JobState) -> None:
         if self.state != source:
@@ -86,19 +92,19 @@ class Job:
 
     def start(self) -> "Job":
         self._require_state(JobState.CREATED, JobState.CHECKING)
-        return replace(self, state=JobState.CHECKING)
+        return replace(self, state=JobState.CHECKING, updated_at=utc_now())
 
     def confirm(self, interval: Interval) -> "Job":
         self._require_state(JobState.CHECKING, JobState.CONFIRMED)
-        return replace(self, state=JobState.CONFIRMED, interval=interval)
+        return replace(self, state=JobState.CONFIRMED, interval=interval, updated_at=utc_now())
 
     def reject(self, reason: Error) -> "Job":
         self._require_state(JobState.CHECKING, JobState.REJECTED)
-        return replace(self, state=JobState.REJECTED, error=reason)
+        return replace(self, state=JobState.REJECTED, error=reason, updated_at=utc_now())
 
     def fail(self, reason: Error) -> "Job":
         self._require_state(JobState.CHECKING, JobState.FAILED)
-        return replace(self, state=JobState.FAILED, error=reason)
+        return replace(self, state=JobState.FAILED, error=reason, updated_at=utc_now())
 
     def cancel(self, now: datetime) -> "Job":
         self._require_state(JobState.CONFIRMED, JobState.CANCELLED)
@@ -106,9 +112,9 @@ class Job:
             raise DomainError(error(
                 "CANCELLATION_TOO_LATE", "start_at", "Время бронирования уже началось",
             ))
-        return replace(self, state=JobState.CANCELLED)
+        return replace(self, state=JobState.CANCELLED, updated_at=utc_now())
 
     def complete_if_due(self, now: datetime) -> "Job":
         if self.state == JobState.CONFIRMED and now >= self.interval.end:
-            return replace(self, state=JobState.COMPLETED)
+            return replace(self, state=JobState.COMPLETED, updated_at=utc_now())
         return self
