@@ -54,7 +54,9 @@ python -m omega_rooms.migrate omega_rooms.sqlite3
 
 Команду можно повторять: применённые версии записываются в `schema_migrations`.
 При перезапуске используйте тот же файл базы: он хранит каталог аудиторий,
-Job, их результаты и ключи идемпотентности.
+заявки, их результаты, временные метки и ключи идемпотентности. Миграция
+`0002` заполняет `created_at` и `updated_at` существующих заявок временем
+миграции: схема `0001` не хранила эти метки.
 
 Пример локальной сборки приложения после миграций:
 
@@ -71,12 +73,12 @@ repository.upsert_rooms([Room("room-101", "Аудитория 101", 30, ("projec
 schedule = InMemorySchedule()
 registry = Registry([SearchRoomsTool(repository, schedule), BookingTool(repository, schedule)])
 dispatcher = Dispatcher(repository, registry)
-dispatcher.recover()
 app = create_app(dispatcher, {"local-token": "local-user"})
 ```
 
 Запускайте сервис с одним процессом Uvicorn и одним общим экземпляром
 `SQLiteRepository`: список активных обработчиков Job хранится в процессе.
-Перед приёмом запросов `Dispatcher.recover()` переводит прерванные Job
-в `failed` с причиной `PROCESSING_INTERRUPTED`. После восстановления
-доступности базы можно вызвать его повторно: активные заявки он пропускает.
+Приложение вызывает `Dispatcher.recover()` перед приёмом запросов и затем
+повторяет проверку в фоне. Когда запись в SQLite снова доступна, прерванная
+заявка переходит в `failed` с причиной `PROCESSING_INTERRUPTED` и сохраняет
+прежний ID. Активные заявки проверка пропускает.
