@@ -269,6 +269,17 @@ class SQLiteApiTests(unittest.TestCase):
         self.assertEqual(replay.status_code, 409)
         self.assertEqual(replay.json()["code"], "IDEMPOTENCY_KEY_REUSED")
 
+    def test_client_cannot_set_job_state_on_creation(self):
+        response = self.client.post(
+            "/jobs",
+            headers={**self.alice, "Idempotency-Key": "state-tampering"},
+            json={**self.booking, "state": "confirmed"},
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["code"], "VALIDATION_ERROR")
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+
     def test_confirmation_transaction_rolls_back_state_and_interval_together(self):
         request = BookingRequest("A-301", "2030-06-01T10:00:00Z", "2030-06-01T11:00:00Z")
         job, _ = self.repository.claim("alice", "rollback", request, lambda: datetime.now(timezone.utc))
