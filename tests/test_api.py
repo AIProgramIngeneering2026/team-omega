@@ -11,7 +11,7 @@ import httpx
 
 from omega_rooms.api import create_app
 from omega_rooms.dispatcher import Dispatcher, Registry
-from omega_rooms.job import BookingRequest, DomainError, Interval, JobState
+from omega_rooms.job import BookingRequest, DomainError, Interval, JobState, error
 from omega_rooms.migrate import migrate
 from omega_rooms.repository import Room
 from omega_rooms.sqlite_repository import SQLiteRepository
@@ -329,6 +329,31 @@ class SQLiteApiTests(unittest.TestCase):
                 "SELECT state, interval_start, interval_end FROM jobs WHERE id = ?", (str(job.id),),
             ).fetchone()
         self.assertEqual(row, ("checking", None, None))
+
+    def test_unknown_operation_has_internal_error_http_envelope(self):
+        class UnknownOperationDispatcher(FakeDispatcher):
+            def execute(self, operation, params):
+                raise DomainError(error("UNKNOWN_OPERATION", "operation", "Неизвестная операция"))
+
+        app = create_app(UnknownOperationDispatcher(), {"test-token": "user-1"})
+
+        async def send_request():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.post("/rooms/search", headers={
+                    "Authorization": "Bearer test-token",
+                }, json={
+                    "start_at": "2026-12-01T10:00:00Z",
+                    "end_at": "2026-12-01T11:00:00Z",
+                    "participants": 10,
+                    "equipment": [],
+                })
+
+        response = asyncio.run(send_request())
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(set(response.json()), {"code", "message", "details"})
+        self.assertEqual(response.json()["code"], "UNKNOWN_OPERATION")
+        self.assertEqual(response.headers["cache-control"], "no-store")
 
 
 if __name__ == "__main__":
