@@ -175,6 +175,32 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()["rooms"]), 1000)
 
+    def test_search_honors_custom_limit_and_rejects_out_of_range_values(self):
+        self.dispatcher.rooms = tuple(
+            Room(f"R-{index:04}", f"Room {index}", 30, ("projector",))
+            for index in range(5)
+        )
+        body = {
+            "start_at": "2026-12-01T10:00:00Z",
+            "end_at": "2026-12-01T11:00:00Z",
+            "participants": 10,
+            "equipment": ["projector"],
+        }
+        limited = self.client.post(
+            "/rooms/search", headers=self.headers, json={**body, "limit": 2},
+        )
+        self.assertEqual(limited.status_code, 200)
+        self.assertEqual(len(limited.json()["rooms"]), 2)
+
+        for limit in (0, 1001):
+            with self.subTest(limit=limit):
+                response = self.client.post(
+                    "/rooms/search", headers=self.headers, json={**body, "limit": limit},
+                )
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["code"], "VALIDATION_ERROR")
+                self.assertEqual(response.json()["details"][0]["field"], "limit")
+
     def test_search_rejects_client_supplied_job_state(self):
         response = self.client.post("/rooms/search", headers=self.headers, json={
             "start_at": "2026-12-01T10:00:00Z",
