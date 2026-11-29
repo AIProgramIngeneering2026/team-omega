@@ -10,7 +10,6 @@ from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .dispatcher import Dispatcher
@@ -120,7 +119,7 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        await run_in_threadpool(dispatcher.recover)
+        dispatcher.recover()
         stopping = asyncio.Event()
 
         async def recover_periodically() -> None:
@@ -129,7 +128,7 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
                     await asyncio.wait_for(stopping.wait(), timeout=1)
                 except asyncio.TimeoutError:
                     try:
-                        await run_in_threadpool(dispatcher.recover)
+                        dispatcher.recover()
                     except DomainError as exc:
                         if exc.code != "STORAGE_UNAVAILABLE":
                             raise

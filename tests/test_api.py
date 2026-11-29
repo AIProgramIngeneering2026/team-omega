@@ -250,7 +250,7 @@ class SQLiteApiTests(unittest.TestCase):
 
     def test_migrations_apply_to_empty_database_and_are_repeatable(self):
         with sqlite3.connect(self.database) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_migrations").fetchall(), [(1,)])
+            self.assertEqual(connection.execute("SELECT version FROM schema_migrations").fetchall(), [(1,), (2,)])
             self.assertIsNotNone(connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'",
             ).fetchone())
@@ -294,6 +294,88 @@ class SQLiteApiTests(unittest.TestCase):
         self.assertEqual(first.status_code, 201)
         self.assertEqual(replay.status_code, 409)
         self.assertEqual(replay.json()["code"], "IDEMPOTENCY_KEY_REUSED")
+
+    def test_result_and_timestamps_survive_app_recreation(self):
+        dispatcher1 = Dispatcher(
+            self.repository, Registry([BookingTool(self.repository, InMemorySchedule())]),
+        )
+        app1 = create_app(dispatcher1, {"alice-token": "alice"})
+        headers = {**self.alice, "Idempotency-Key": "restart"}
+
+        async def exercise_restart():
+            async with app1.router.lifespan_context(app1):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app1), base_url="http://test",
+                ) as client:
+                    created = await client.post("/jobs", headers=headers, json=self.booking)
+                    self.assertEqual(created.status_code, 201)
+                    original = created.json()
+
+            repository2 = SQLiteRepository(self.database)
+            dispatcher2 = Dispatcher(
+                repository2, Registry([BookingTool(repository2, InMemorySchedule())]),
+            )
+            app2 = create_app(dispatcher2, {"alice-token": "alice"})
+            async with app2.router.lifespan_context(app2):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app2), base_url="http://test",
+                ) as client:
+                    fetched = await client.get(f"/jobs/{original['id']}", headers=self.alice)
+                    replay = await client.post("/jobs", headers=headers, json=self.booking)
+                    self.assertEqual(fetched.status_code, 200)
+                    self.assertEqual(replay.status_code, 200)
+                    self.assertEqual(fetched.json()["state"], "confirmed")
+                    self.assertEqual(replay.json()["id"], original["id"])
+                    for response in (fetched.json(), replay.json()):
+                        self.assertEqual(response["created_at"], original["created_at"])
+                        self.assertEqual(response["updated_at"], original["updated_at"])
+
+            with sqlite3.connect(self.database) as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1)
+
+        asyncio.run(exercise_restart())
+
+    def test_storage_failure_is_recovered_without_restarting_app(self):
+        class ConfirmUnavailableRepository(SQLiteRepository):
+            def confirm(self, job_id, interval):
+                raise DomainError(error("STORAGE_UNAVAILABLE", "$", "Хранилище временно недоступно"))
+
+        repository = ConfirmUnavailableRepository(self.database)
+        dispatcher = Dispatcher(
+            repository, Registry([BookingTool(repository, InMemorySchedule())]),
+        )
+        app = create_app(dispatcher, {"alice-token": "alice"})
+        headers = {**self.alice, "Idempotency-Key": "temporary-storage-failure"}
+
+        async def exercise_recovery():
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test",
+                ) as client:
+                    failed_request = await client.post("/jobs", headers=headers, json=self.booking)
+                    self.assertEqual(failed_request.status_code, 503)
+                    with sqlite3.connect(self.database) as connection:
+                        job_id, = connection.execute(
+                            "SELECT id FROM jobs WHERE owner_id = 'alice' AND idempotency_key = ?",
+                            ("temporary-storage-failure",),
+                        ).fetchone()
+
+                    recovered = None
+                    for _ in range(40):
+                        recovered = await client.get(f"/jobs/{job_id}", headers=self.alice)
+                        if recovered.json()["state"] == "failed":
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(recovered.status_code, 200)
+                    self.assertEqual(recovered.json()["state"], "failed")
+                    self.assertEqual(recovered.json()["error"]["code"], "PROCESSING_INTERRUPTED")
+
+                    replay = await client.post("/jobs", headers=headers, json=self.booking)
+                    self.assertEqual(replay.status_code, 200)
+                    self.assertEqual(replay.json()["id"], job_id)
+                    self.assertEqual(replay.json()["state"], "failed")
+
+        asyncio.run(exercise_recovery())
 
     def test_client_cannot_set_job_state_on_creation(self):
         response = self.client.post(
