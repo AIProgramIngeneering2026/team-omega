@@ -1,12 +1,14 @@
+import asyncio
 import unittest
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 
 from omega_rooms.api import create_app
-from omega_rooms.job import BookingRequest, JobState
+from omega_rooms.job import BookingRequest, DomainError, JobState, error
 from omega_rooms.repository import Room
 from omega_rooms.tools import RoomSearchResult
 
@@ -87,6 +89,29 @@ class ApiTests(unittest.TestCase):
         response = self.client.get(f"/jobs/{self.dispatcher.job.id}")
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["code"], "UNAUTHORIZED")
+
+    def test_unknown_operation_has_internal_error_http_envelope(self):
+        class UnknownOperationDispatcher(FakeDispatcher):
+            def execute(self, operation, params):
+                raise DomainError(error("UNKNOWN_OPERATION", "operation", "Неизвестная операция"))
+
+        app = create_app(UnknownOperationDispatcher(), {"test-token": "user-1"})
+
+        async def send_request():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.post("/rooms/search", headers=self.headers, json={
+                    "start_at": "2026-12-01T10:00:00Z",
+                    "end_at": "2026-12-01T11:00:00Z",
+                    "participants": 10,
+                    "equipment": [],
+                })
+
+        response = asyncio.run(send_request())
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(set(response.json()), {"code", "message", "details"})
+        self.assertEqual(response.json()["code"], "UNKNOWN_OPERATION")
+        self.assertEqual(response.headers["cache-control"], "no-store")
 
 
 if __name__ == "__main__":
