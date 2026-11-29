@@ -631,6 +631,7 @@ components:
             - SCHEDULE_UNAVAILABLE
             - PROCESSING_INTERRUPTED
             - STORAGE_UNAVAILABLE
+            - UNKNOWN_OPERATION
             - INTERNAL_ERROR
         message:
           type: string
@@ -651,7 +652,7 @@ components:
           description: |
             Имя поля тела, параметра пути или заголовка: start_at, end_at,
             room_id, participants, equipment.0, state, job_id,
-            Idempotency-Key, Authorization, Content-Type.
+            operation, Idempotency-Key, Authorization, Content-Type.
             Вложенные поля — через точку; $ обозначает запрос целиком
             (например, отказ расписания, хранилища или синтаксис JSON).
         issue:

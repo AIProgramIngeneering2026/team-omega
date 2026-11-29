@@ -52,6 +52,8 @@ def _status_for(code: str) -> int:
         return 504
     if code in {"SCHEDULE_UNAVAILABLE", "SCHEDULE_INVALID_RESPONSE"}:
         return 502
+    if code == "UNKNOWN_OPERATION":
+        return 500
     return 500
 
 
@@ -159,33 +161,33 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             chunks.append(chunk)
         body = b"".join(chunks)
         request._body = body
-
-        async def replay_body():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        request._receive = replay_body
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.exception_handler(DomainError)
     async def domain_error_handler(request: Request, exc: DomainError):
-        headers = {"WWW-Authenticate": "Bearer"} if exc.code == "UNAUTHORIZED" else None
+        headers = {"Cache-Control": "no-store"}
+        if exc.code == "UNAUTHORIZED":
+            headers["WWW-Authenticate"] = "Bearer"
         return JSONResponse(_error_body(exc.reason), status_code=_status_for(exc.code), headers=headers)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(request: Request, exc: StarletteHTTPException):
         if exc.status_code == 405:
             reason = error("METHOD_NOT_ALLOWED", "$", "Метод не поддерживается для этого маршрута")
-            headers = dict(exc.headers or {})
+            headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
             return JSONResponse(_error_body(reason), status_code=405, headers=headers)
-        reason = error("ROUTE_NOT_FOUND", "$", "Маршрут не найден")
-        return JSONResponse(_error_body(reason), status_code=404)
+        if exc.status_code == 404:
+            reason = error("ROUTE_NOT_FOUND", "$", "Маршрут не найден")
+            return JSONResponse(_error_body(reason), status_code=404, headers={"Cache-Control": "no-store"})
+        reason = error("INTERNAL_ERROR", "$", "Не удалось выполнить запрос")
+        return JSONResponse(_error_body(reason), status_code=500, headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(Exception)
     async def internal_error_handler(request: Request, exc: Exception):
         reason = error("INTERNAL_ERROR", "$", "Не удалось выполнить запрос")
-        return JSONResponse(_error_body(reason), status_code=500)
+        return JSONResponse(_error_body(reason), status_code=500, headers={"Cache-Control": "no-store"})
 
     def owner(request: Request) -> str:
         authorization = request.headers.get("authorization", "")
