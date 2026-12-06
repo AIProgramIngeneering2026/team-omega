@@ -26,6 +26,20 @@ Omega Rooms — сервис поиска и бронирования униве
 python3 -B -m unittest discover -s tests -v
 ```
 
+### Покрытие кода
+
+```sh
+python3 -m pip install -r requirements-test.txt
+python3 -B -m coverage run -m unittest discover -s tests -v
+python3 -m coverage report --show-missing
+```
+
+GitHub Actions запускает те же проверки на каждом PR. Отчёт показывает пропущенные
+строки в пакете `omega_rooms`. Если покрытие строк ниже 80%, проверка завершается
+ошибкой. Порог задан в `.coveragerc`.
+Чтобы ошибка блокировала слияние, проверку `coverage` нужно сделать обязательной
+в правилах ветки `main` (пункт 5.5).
+
 ## HTTP API
 
 Установите зависимости API командой `pip install -r requirements.txt`. Соберите
