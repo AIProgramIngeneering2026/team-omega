@@ -1,13 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Barrier
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from omega_rooms.dispatcher import Dispatcher, Registry
+from omega_rooms.dispatcher import BookingWork, Dispatcher, Registry
 from omega_rooms.job import BookingRequest, DomainError, Interval, JobState, error
 from omega_rooms.repository import InMemoryRepository, Room
-from omega_rooms.tools import BookingTool, InMemorySchedule, SearchRequest, SearchRoomsTool
+from omega_rooms.tools import BookingTool, InMemorySchedule, Schedule, SearchRequest, SearchRoomsTool
 
 
 NOW = datetime(2026, 11, 21, 8, tzinfo=timezone.utc)
@@ -190,3 +191,54 @@ class ToolsTest(TestCase):
         job = self.book(start="2026-11-21T15:00:00.1+05:00")
         self.assertEqual(job.state, JobState.CONFIRMED)
         self.assertEqual(job.interval.start, NOW.replace(hour=10, microsecond=100000))
+
+
+class ToolUnitTest(TestCase):
+    def test_search_tool_with_invalid_params_rejects_before_checking_schedule(self):
+        valid = SearchRequest(START, END, 30, ("projector",))
+        cases = (
+            (replace(valid, start_at="2026-11-21T10:00:00"), "start_at"),
+            (replace(valid, end_at=START), "end_at"),
+            (replace(valid, participants=True), "participants"),
+            (replace(valid, equipment=("projector", "projector")), "equipment.1"),
+        )
+        for request, field in cases:
+            with self.subTest(field=field):
+                schedule = Mock(spec=Schedule)
+                tool = SearchRoomsTool(InMemoryRepository([ROOM_A]), schedule, lambda: NOW)
+
+                with self.assertRaises(DomainError) as caught:
+                    tool.execute(request)
+
+                self.assertEqual(caught.exception.code, "VALIDATION_ERROR")
+                self.assertEqual(caught.exception.details[0].field, field)
+                schedule.busy_rooms.assert_not_called()
+
+    def test_search_tool_with_exact_capacity_and_adjacent_slots_returns_room(self):
+        schedule = InMemorySchedule({
+            ROOM_A.id: (
+                Interval(NOW.replace(hour=9), NOW.replace(hour=10)),
+                Interval(NOW.replace(hour=11), NOW.replace(hour=12)),
+            ),
+        })
+        tool = SearchRoomsTool(InMemoryRepository([ROOM_A]), schedule, lambda: NOW)
+        request = SearchRequest(START, END, 30, ("projector",))
+
+        with patch("omega_rooms.tools.monotonic", return_value=0):
+            result = tool.execute(request)
+
+        self.assertEqual(result.rooms, (ROOM_A,))
+
+    def test_booking_tool_when_schedule_fails_leaves_job_checking(self):
+        repo = InMemoryRepository([ROOM_A])
+        request = BookingRequest(ROOM_A.id, START, END)
+        job, _ = repo.claim("alice", "key", request, lambda: NOW)
+        checking = repo.start(job.id)
+        tool = BookingTool(repo, UnavailableSchedule(), lambda: NOW)
+
+        with patch("omega_rooms.tools.monotonic", return_value=0):
+            with self.assertRaises(DomainError) as caught:
+                tool.execute(BookingWork(job.id, request))
+
+        self.assertEqual(caught.exception.code, "SCHEDULE_TIMEOUT")
+        self.assertEqual(repo.get(job.id), checking)
