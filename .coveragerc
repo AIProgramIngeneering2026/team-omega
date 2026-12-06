@@ -1,0 +1,5 @@
+[run]
+source = omega_rooms
+
+[report]
+fail_under = 80
