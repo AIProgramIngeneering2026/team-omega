@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .dispatcher import Dispatcher
@@ -190,7 +191,8 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             raise _bad_request("equipment", "Код оборудования должен быть строкой длиной 1–128 символов")
         if len(set(equipment)) != len(equipment):
             raise _bad_request("equipment", "Коды оборудования не должны повторяться")
-        result: RoomSearchResult = dispatcher.execute(
+        result: RoomSearchResult = await run_in_threadpool(
+            dispatcher.execute,
             "SearchRoomsTool", SearchRequest(start, end, participants, tuple(equipment)),
         )
         return {"rooms": [
@@ -212,7 +214,9 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             _string(body, "start_at", 64, nonempty=False),
             _string(body, "end_at", 64, nonempty=False),
         )
-        job, created = dispatcher.book_with_status("BookingTool", user, key, booking)
+        job, created = await run_in_threadpool(
+            dispatcher.book_with_status, "BookingTool", user, key, booking,
+        )
         status = 201 if created else 200
         return JSONResponse(
             _job_body(job), status_code=status,
