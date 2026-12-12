@@ -1,12 +1,16 @@
 """HTTP-адаптер к сервису университетского расписания."""
 
+import asyncio
 import json
 import os
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+
+import httpx
 
 from .job import DomainError, Interval, error
+
+
+_ATTEMPT_TIMEOUT = 2.0
 
 
 class HttpScheduleAdapter:
@@ -30,44 +34,31 @@ class HttpScheduleAdapter:
             ("end_at", interval.end.isoformat()),
         ]
         separator = "&" if "?" in self._base_url else "?"
-        request = Request(
-            f"{self._base_url}{separator}{urlencode(params)}",
-            headers={"Accept": "application/json"},
-            method="GET",
-        )
+        url = f"{self._base_url}{separator}{urlencode(params)}"
 
+        # Closing the loop does not wait for an outstanding OS DNS lookup.
+        loop = asyncio.new_event_loop()
         try:
-            try:
-                response = urlopen(request, timeout=timeout)
-            except HTTPError as exc:
-                # Считываем тело ошибки, но статус, отличный от 200, всё равно
-                # нарушает контракт.
-                body = exc.read()
-                return self._validate_response(exc.code, exc.headers, body, room_ids)
-            with response:
-                body = response.read()
-                return self._validate_response(response.status, response.headers, body, room_ids)
-        except DomainError:
-            raise
-        except URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, OSError)) and (
-                isinstance(exc.reason, TimeoutError)
-                or getattr(exc.reason, "errno", None) in {60, 110, 10060}
-            ):
-                raise DomainError(error(
-                    "SCHEDULE_TIMEOUT", "$", "Вышло время проверки расписания",
-                )) from None
+            response = loop.run_until_complete(
+                asyncio.wait_for(self._get(url), timeout=min(_ATTEMPT_TIMEOUT, timeout)),
+            )
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            raise DomainError(error(
+                "SCHEDULE_TIMEOUT", "$", "Вышло время проверки расписания",
+            )) from None
+        except httpx.RequestError:
             raise DomainError(error(
                 "SCHEDULE_UNAVAILABLE", "$", "Источник расписания недоступен",
             )) from None
-        except (TimeoutError, OSError) as exc:
-            if isinstance(exc, TimeoutError) or getattr(exc, "errno", None) in {60, 110, 10060}:
-                raise DomainError(error(
-                    "SCHEDULE_TIMEOUT", "$", "Вышло время проверки расписания",
-                )) from None
-            raise DomainError(error(
-                "SCHEDULE_UNAVAILABLE", "$", "Источник расписания недоступен",
-            )) from None
+        finally:
+            loop.close()
+
+        return self._validate_response(response.status_code, response.headers, response.content, room_ids)
+
+    @staticmethod
+    async def _get(url: str) -> httpx.Response:
+        async with httpx.AsyncClient(timeout=None) as client:
+            return await client.get(url, headers={"Accept": "application/json"})
 
     @staticmethod
     def _validate_response(status: int, headers, body: bytes, room_ids: set[str]) -> set[str]:
