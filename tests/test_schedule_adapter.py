@@ -1,0 +1,133 @@
+import json
+import threading
+import unittest
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import monotonic, sleep
+from unittest.mock import patch
+
+from omega_rooms.dispatcher import Dispatcher, Registry
+from omega_rooms.job import BookingRequest, DomainError, Interval, JobState
+from omega_rooms.repository import InMemoryRepository, Room
+from omega_rooms.schedule_adapter import HttpScheduleAdapter
+from omega_rooms.tools import BookingTool
+
+
+NOW = datetime(2026, 11, 21, 8, tzinfo=timezone.utc)
+
+
+class _ScheduleHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        busy_rooms = ["A-301", "A-301"] if self.path.startswith("/duplicate?") else []
+        body = json.dumps({"busy_rooms": busy_rooms}).encode("utf-8")
+        self.server.received_path = self.path
+        try:
+            if self.path.startswith("/stall?"):
+                sleep(3)
+            self.send_response(503 if self.path.startswith("/bad-status?") else 200)
+            if not self.path.startswith("/bad-content-type?"):
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.path.startswith("/slow?"):
+                for byte in body:
+                    self.wfile.write(bytes([byte]))
+                    sleep(0.1)
+            else:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The client may close the connection while the fake is still sending.
+            pass
+
+    def log_message(self, format, *args):
+        pass
+
+
+class ScheduleAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScheduleHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def book(self, url):
+        repository = InMemoryRepository([Room("A-301", "А-301", 30, ())])
+        dispatcher = Dispatcher(
+            repository,
+            Registry([BookingTool(repository, HttpScheduleAdapter(url), lambda: NOW)]),
+            lambda: NOW,
+        )
+
+        job = dispatcher.book(
+            "BookingTool", "alice", "request-1",
+            BookingRequest("A-301", "2026-11-21T15:00:00+05:00", "2026-11-21T16:00:00+05:00"),
+        )
+        return job, repository
+
+    def test_successful_external_call_confirms_booking(self):
+        job, _ = self.book(f"{self.url}/availability")
+        self.assertEqual(job.state, JobState.CONFIRMED)
+        self.assertIn("room_id=A-301", self.server.received_path)
+        self.assertIn("start_at=2026-11-21T10%3A00%3A00%2B00%3A00", self.server.received_path)
+
+    def test_duplicate_busy_room_fails_booking(self):
+        job, repository = self.book(f"{self.url}/duplicate")
+
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_INVALID_RESPONSE")
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_stalled_response_exhausts_attempt_timeout(self):
+        started = monotonic()
+        job, repository = self.book(f"{self.url}/stall")
+        elapsed = monotonic() - started
+
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_TIMEOUT")
+        self.assertLess(elapsed, 2.8)
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_slow_body_exhausts_total_budget_before_attempt_timeout(self):
+        with patch("omega_rooms.tools._SCHEDULE_TIMEOUT", 0.4):
+            started = monotonic()
+            job, repository = self.book(f"{self.url}/slow")
+            elapsed = monotonic() - started
+
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_TIMEOUT")
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_rejects_bad_http_contract_after_reading_response_body(self):
+        adapter = HttpScheduleAdapter(f"{self.url}/bad-content-type")
+        with patch.object(adapter, "_validate_response", wraps=adapter._validate_response) as validate:
+            with self.assertRaises(DomainError) as caught:
+                adapter.busy_rooms({"A-301"}, _interval(), timeout=2)
+
+        self.assertEqual(validate.call_args.args[2], b'{"busy_rooms": []}')
+        self.assertEqual(caught.exception.code, "SCHEDULE_INVALID_RESPONSE")
+
+    def test_rejects_non_success_http_status(self):
+        adapter = HttpScheduleAdapter(f"{self.url}/bad-status")
+        with self.assertRaises(DomainError) as caught:
+            adapter.busy_rooms({"A-301"}, _interval(), timeout=2)
+
+        self.assertEqual(caught.exception.code, "SCHEDULE_INVALID_RESPONSE")
+
+
+def _interval():
+    return Interval(
+        datetime(2026, 11, 21, 10, tzinfo=timezone.utc),
+        datetime(2026, 11, 21, 11, tzinfo=timezone.utc),
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

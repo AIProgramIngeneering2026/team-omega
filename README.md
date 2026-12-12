@@ -16,7 +16,7 @@ Omega Rooms — сервис поиска и бронирования униве
 
 ## Статус проекта
 
-В практике 3 реализовано доменное ядро на Python 3.10+. Оно проверяет переходы Job, выбирает операции через Registry и выполняет поиск и бронирование аудиторий. Для хранилища и расписания есть реализации в памяти. HTTP API и постоянное хранилище предусмотрены в следующих практиках.
+В практике 3 реализовано доменное ядро на Python 3.10+. Оно проверяет переходы Job, выбирает операции через Registry и выполняет поиск и бронирование аудиторий. Для хранилища есть реализации в памяти и SQLite; расписание доступно через HTTP-адаптер или реализацию в памяти для тестов.
 
 ## Тесты доменного ядра
 
@@ -51,6 +51,26 @@ from omega_rooms.api import create_app
 
 app = create_app(dispatcher, {"token-value": "user-id"})
 ```
+
+### Подключение внешнего расписания
+
+Для `HttpScheduleAdapter` задайте URL операции проверки занятости через
+переменную окружения `OMEGA_SCHEDULE_URL`. Поставщик принимает GET с
+повторяющимися параметрами `room_id` и параметрами `start_at`/`end_at`, а
+возвращает `200 OK`, `Content-Type: application/json` и объект
+`{"busy_rooms": ["A-301"]}`. В тестах можно передать URL fake напрямую:
+
+```python
+from omega_rooms.schedule_adapter import HttpScheduleAdapter
+from omega_rooms.tools import BookingTool, SearchRoomsTool
+
+schedule = HttpScheduleAdapter()  # URL берётся из OMEGA_SCHEDULE_URL
+booking_tool = BookingTool(repository, schedule)
+search_tool = SearchRoomsTool(repository, schedule)
+```
+
+Ответ с другим статусом или типом содержимого завершается
+`SCHEDULE_INVALID_RESPONSE` и не трактуется как свободное расписание.
 
 Для локального сервера передайте `app` в Uvicorn, например:
 `uvicorn module_name:app --host 127.0.0.1 --port 8000`. Схемы и ответы API
