@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -147,12 +148,19 @@ class ToolsTest(TestCase):
         repo = TemporarilyUnavailableRepository([ROOM_A])
         registry = Registry([BookingTool(repo, InMemorySchedule(), lambda: NOW)])
         self.dispatcher = Dispatcher(repo, registry, lambda: NOW)
-        with self.assertRaises(DomainError) as caught:
-            self.book()
+        with self.assertLogs("omega_rooms.dispatcher", "INFO") as logs:
+            with self.assertRaises(DomainError) as caught:
+                self.book()
         self.assertEqual(caught.exception.code, "STORAGE_UNAVAILABLE")
 
         repo.available = True
         recovered, = self.dispatcher.recover()
+        started, finished = (json.loads(record.getMessage()) for record in logs.records)
+        self.assertEqual((started["event"], finished["event"]), ("job.started", "job.finished"))
+        self.assertEqual(started["job_id"], str(recovered.id))
+        self.assertEqual(finished["job_id"], str(recovered.id))
+        self.assertEqual(finished["error_code"], "STORAGE_UNAVAILABLE")
+        self.assertNotIn("outcome", finished)
         self.assertEqual(recovered.state, JobState.FAILED)
         self.assertEqual(recovered.error.code, "PROCESSING_INTERRUPTED")
         self.assertEqual(self.book(), recovered)
