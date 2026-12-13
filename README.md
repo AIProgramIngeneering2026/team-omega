@@ -71,8 +71,10 @@ booking_tool = BookingTool(repository, schedule)
 search_tool = SearchRoomsTool(repository, schedule)
 ```
 
-Ответ с другим статусом или типом содержимого завершается
-`SCHEDULE_INVALID_RESPONSE` и не трактуется как свободное расписание.
+После HTTP `502`, `503` или `504` адаптер повторяет GET не более одного раза
+в рамках общего бюджета 5 секунд. Каждая попытка ограничена 2 секундами.
+Остальные нарушения HTTP-контракта завершаются `SCHEDULE_INVALID_RESPONSE`.
+[Правила повторов и ошибок](docs/tool-contract.md#http-контракт-внешнего-расписания).
 
 Для локального сервера передайте `app` в Uvicorn, например:
 `uvicorn module_name:app --host 127.0.0.1 --port 8000`. Схемы и ответы API

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from time import monotonic
 from urllib.parse import urlencode
 
 import httpx
@@ -11,6 +12,8 @@ from .job import DomainError, Interval, error
 
 
 _ATTEMPT_TIMEOUT = 2.0
+_MAX_ATTEMPTS = 2
+_RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
 
 class HttpScheduleAdapter:
@@ -27,6 +30,7 @@ class HttpScheduleAdapter:
             raise ValueError("Укажите URL расписания через OMEGA_SCHEDULE_URL или base_url")
 
     def busy_rooms(self, room_ids: set[str], interval: Interval, *, timeout: float) -> set[str]:
+        deadline = monotonic() + timeout
         params = [
             ("room_id", room_id) for room_id in sorted(room_ids)
         ] + [
@@ -39,9 +43,15 @@ class HttpScheduleAdapter:
         # Closing the loop does not wait for an outstanding OS DNS lookup.
         loop = asyncio.new_event_loop()
         try:
-            response = loop.run_until_complete(
-                asyncio.wait_for(self._get(url), timeout=min(_ATTEMPT_TIMEOUT, timeout)),
-            )
+            for _ in range(_MAX_ATTEMPTS):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                response = loop.run_until_complete(
+                    asyncio.wait_for(self._get(url), timeout=min(_ATTEMPT_TIMEOUT, remaining)),
+                )
+                if response.status_code not in _RETRYABLE_STATUSES:
+                    break
         except (asyncio.TimeoutError, httpx.TimeoutException):
             raise DomainError(error(
                 "SCHEDULE_TIMEOUT", "$", "Вышло время проверки расписания",
