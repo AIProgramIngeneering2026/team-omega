@@ -1,3 +1,5 @@
+import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Protocol, TypeVar
@@ -5,6 +7,9 @@ from uuid import UUID
 
 from .job import BookingRequest, DomainError, Error, Job, JobState, error
 from .repository import Repository
+
+
+logger = logging.getLogger(__name__)
 
 
 Params = TypeVar("Params", contravariant=True)
@@ -81,28 +86,46 @@ class Dispatcher:
         job, claimed = self._repository.claim(owner, key, request, self._clock)
         if not claimed:
             return job, False
+        _log_job_event("job.started", job.id, operation, logging.INFO)
         try:
-            self._repository.start(job.id)
             try:
-                outcome = tool.execute(BookingWork(job.id, job.request))
-            except DomainError as exc:
-                if exc.code == "STORAGE_UNAVAILABLE":
-                    raise
-                outcome = Failure(exc.reason)
-            except Exception:
-                outcome = Failure(self._internal_error())
+                saved = self._process_booking(tool, job)
+            finally:
+                self._repository.release(job.id)
+        except DomainError as exc:
+            _log_job_event("job.finished", job.id, operation, logging.WARNING, error_code=exc.code)
+            raise
+        except Exception:
+            _log_job_event("job.finished", job.id, operation, logging.ERROR, error_code="INTERNAL_ERROR")
+            raise
 
-            saved = self._repository.get_for_owner(owner, job.id, self._clock)
-            if saved.state != JobState.CHECKING:
-                # Tool мог сохранить исход, а владелец — успеть отменить бронь.
-                return saved, True
-            if isinstance(outcome, Rejection):
-                return self._repository.reject(job.id, outcome.reason), True
-            if isinstance(outcome, Failure):
-                return self._repository.fail(job.id, outcome.reason), True
-            return self._repository.fail(job.id, self._internal_error()), True
-        finally:
-            self._repository.release(job.id)
+        level = logging.WARNING if saved.error else logging.INFO
+        _log_job_event(
+            "job.finished", job.id, operation, level, outcome=saved.state.value,
+            error_code=saved.error.code if saved.error else None,
+        )
+        return saved, True
+
+    def _process_booking(self, tool: Tool, job: Job) -> Job:
+        self._repository.start(job.id)
+        try:
+            outcome = tool.execute(BookingWork(job.id, job.request))
+        except DomainError as exc:
+            if exc.code == "STORAGE_UNAVAILABLE":
+                raise
+            outcome = Failure(exc.reason)
+        except Exception:
+            outcome = Failure(self._internal_error())
+
+        saved = self._repository.get_for_owner(job.owner_id, job.id, self._clock)
+        if saved.state != JobState.CHECKING:
+            # Tool мог сохранить исход, а владелец — успеть отменить бронь.
+            return saved
+        if isinstance(outcome, Rejection):
+            return self._repository.reject(job.id, outcome.reason)
+        if isinstance(outcome, Failure):
+            return self._repository.fail(job.id, outcome.reason)
+        return self._repository.fail(job.id, self._internal_error())
 
     def get(self, owner: str, job_id: UUID) -> Job:
         return self._repository.get_for_owner(owner, job_id, self._clock)
@@ -116,3 +139,21 @@ class Dispatcher:
     @staticmethod
     def _internal_error() -> Error:
         return error("INTERNAL_ERROR", "$", "Не удалось завершить операцию")
+
+
+def _log_job_event(
+    event: str, job_id: UUID, operation: str, level: int, *,
+    outcome: str | None = None, error_code: str | None = None,
+) -> None:
+    record = {
+        "timestamp": utc_now().isoformat(),
+        "level": logging.getLevelName(level),
+        "event": event,
+        "job_id": str(job_id),
+        "operation": operation,
+    }
+    if outcome is not None:
+        record["outcome"] = outcome
+    if error_code is not None:
+        record["error_code"] = error_code
+    logger.log(level, json.dumps(record))
