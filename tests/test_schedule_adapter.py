@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+from collections import defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic, sleep
@@ -28,7 +29,12 @@ class _ScheduleHandler(BaseHTTPRequestHandler):
         try:
             if self.path.startswith("/stall?"):
                 sleep(3)
-            self.send_response(503 if self.path.startswith("/bad-status?") else 200)
+            route = urlsplit(self.path).path
+            if route == "/temporary-status" and not self.server.responses[route]:
+                status = 503
+            else:
+                status = {"/bad-status": 503, "/permanent-status": 401}.get(route, 200)
+            self.send_response(status)
             if not self.path.startswith("/bad-content-type?"):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -44,7 +50,9 @@ class _ScheduleHandler(BaseHTTPRequestHandler):
             pass
 
     def log_request(self, code="-", size="-"):
-        self.server.last_response = (urlsplit(self.path).path, code)
+        route = urlsplit(self.path).path
+        self.server.responses[route].append(code)
+        self.server.last_response = (route, code)
 
     def log_message(self, format, *args):
         pass
@@ -54,6 +62,7 @@ class ScheduleAdapterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScheduleHandler)
+        cls.server.responses = defaultdict(list)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.url = f"http://127.0.0.1:{cls.server.server_port}"
@@ -63,6 +72,9 @@ class ScheduleAdapterTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join()
+
+    def setUp(self):
+        self.server.responses.clear()
 
     def book(self, url):
         repository = InMemoryRepository([Room("A-301", "А-301", 30, ())])
@@ -110,6 +122,40 @@ class ScheduleAdapterTests(unittest.TestCase):
         self.assertEqual(job.state, JobState.FAILED)
         self.assertEqual(job.error.code, "SCHEDULE_TIMEOUT")
         self.assertLess(elapsed, 1.2)
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_retry_after_temporary_status_confirms_booking(self):
+        job, _ = self.book(f"{self.url}/temporary-status")
+
+        self.assertEqual(self.server.responses["/temporary-status"], [503, 200])
+        self.assertEqual(job.state, JobState.CONFIRMED)
+
+    def test_retry_policy_treats_permanent_status_as_terminal(self):
+        job, repository = self.book(f"{self.url}/permanent-status")
+
+        self.assertEqual(self.server.responses["/permanent-status"], [401])
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_INVALID_RESPONSE")
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_retry_limit_returns_failure_after_two_temporary_responses(self):
+        job, repository = self.book(f"{self.url}/bad-status")
+
+        self.assertEqual(self.server.responses["/bad-status"], [503, 503])
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_INVALID_RESPONSE")
+        self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_retry_does_not_start_when_budget_is_exhausted(self):
+        def clock():
+            return 5.0 if self.server.responses.get("/bad-status") else 0.0
+
+        with patch("omega_rooms.schedule_adapter.monotonic", side_effect=clock):
+            job, repository = self.book(f"{self.url}/bad-status")
+
+        self.assertEqual(self.server.responses["/bad-status"], [503])
+        self.assertEqual(job.state, JobState.FAILED)
+        self.assertEqual(job.error.code, "SCHEDULE_TIMEOUT")
         self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
 
     def test_schedule_http_failure_is_visible_in_job_events(self):
