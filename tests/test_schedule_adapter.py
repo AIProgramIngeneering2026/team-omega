@@ -5,7 +5,11 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic, sleep
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
+from fastapi.testclient import TestClient
+
+from omega_rooms.api import create_app
 from omega_rooms.dispatcher import Dispatcher, Registry
 from omega_rooms.job import BookingRequest, DomainError, Interval, JobState
 from omega_rooms.repository import InMemoryRepository, Room
@@ -38,6 +42,9 @@ class _ScheduleHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # The client may close the connection while the fake is still sending.
             pass
+
+    def log_request(self, code="-", size="-"):
+        self.server.last_response = (urlsplit(self.path).path, code)
 
     def log_message(self, format, *args):
         pass
@@ -104,6 +111,37 @@ class ScheduleAdapterTests(unittest.TestCase):
         self.assertEqual(job.error.code, "SCHEDULE_TIMEOUT")
         self.assertLess(elapsed, 1.2)
         self.assertEqual(repository.busy_rooms({"A-301"}, _interval()), set())
+
+    def test_schedule_http_failure_is_visible_in_job_events(self):
+        repository = InMemoryRepository([Room("A-301", "А-301", 30, ())])
+        adapter = HttpScheduleAdapter(f"{self.url}/bad-status")
+        dispatcher = Dispatcher(
+            repository, Registry([BookingTool(repository, adapter, lambda: NOW)]), lambda: NOW,
+        )
+        app = create_app(dispatcher, {"synthetic-demo-token": "demo-owner"})
+        self.server.last_response = None
+
+        with TestClient(app) as client, self.assertLogs("omega_rooms.dispatcher", "INFO") as logs:
+            response = client.post(
+                "/jobs",
+                headers={"Authorization": "Bearer synthetic-demo-token", "Idempotency-Key": "demo-key"},
+                json={
+                    "room_id": "A-301", "start_at": "2026-11-21T10:00:00Z",
+                    "end_at": "2026-11-21T11:00:00Z",
+                },
+            )
+
+        self.assertEqual(self.server.last_response, ("/bad-status", 503))
+        self.assertEqual(response.status_code, 201)
+        job = response.json()
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["error"]["code"], "SCHEDULE_INVALID_RESPONSE")
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        job_events = [event for event in events if event["job_id"] == job["id"]]
+        self.assertEqual([event["event"] for event in job_events], ["job.started", "job.finished"])
+        self.assertEqual(job_events[1]["outcome"], "failed")
+        self.assertEqual(job_events[1]["error_code"], "SCHEDULE_INVALID_RESPONSE")
+        self.assertNotIn("synthetic-demo-token", "\n".join(logs.output))
 
     def test_rejects_bad_http_contract_after_reading_response_body(self):
         adapter = HttpScheduleAdapter(f"{self.url}/bad-content-type")
