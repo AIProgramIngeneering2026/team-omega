@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic, sleep
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -41,6 +42,9 @@ class _ScheduleHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # The client may close the connection while the fake is still sending.
             pass
+
+    def log_request(self, code="-", size="-"):
+        self.server.last_response = (urlsplit(self.path).path, code)
 
     def log_message(self, format, *args):
         pass
@@ -115,6 +119,7 @@ class ScheduleAdapterTests(unittest.TestCase):
             repository, Registry([BookingTool(repository, adapter, lambda: NOW)]), lambda: NOW,
         )
         app = create_app(dispatcher, {"synthetic-demo-token": "demo-owner"})
+        self.server.last_response = None
 
         with TestClient(app) as client, self.assertLogs("omega_rooms.dispatcher", "INFO") as logs:
             response = client.post(
@@ -126,6 +131,7 @@ class ScheduleAdapterTests(unittest.TestCase):
                 },
             )
 
+        self.assertEqual(self.server.last_response, ("/bad-status", 503))
         self.assertEqual(response.status_code, 201)
         job = response.json()
         self.assertEqual(job["state"], "failed")
