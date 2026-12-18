@@ -97,3 +97,36 @@ format="%(message)s")`, чтобы видеть JSON-сообщения логг
 код ошибки описывает попытку исполнения. Повтор с тем же ключом идемпотентности
 не выполняет Job заново. Параметры запроса и тексты исключений в эти события
 не записываются.
+
+Каждый HTTP-запрос получает новый UUID в заголовке ответа `X-Correlation-ID`.
+JSON-событие `http.request.completed` содержит этот идентификатор и безопасные
+метаданные запроса. Для запросов к `/jobs` оно также содержит `job_id`;
+`job.started` и `job.finished` включают correlation ID запроса, создавшего Job.
+Запрос чтения Job получает другой correlation ID, а событие HTTP содержит тот
+же `job_id`. Тела запросов, заголовки авторизации и ответы расписания не
+записываются.
+
+### PostgreSQL и перенос SQLite
+
+Для постоянного хранения создайте `PostgresRepository` с DSN PostgreSQL и
+передайте его инструментам так же, как `SQLiteRepository`. При инициализации
+применяется миграция `omega_rooms/migrations/001_postgres.sql`. Установите
+зависимости командой `pip install -r requirements.txt`.
+
+```python
+import os
+from omega_rooms.postgres_repository import PostgresRepository
+
+repository = PostgresRepository(os.environ["OMEGA_DATABASE_URL"], rooms)
+```
+
+Чтобы перенести существующие Job из SQLite, выполните:
+
+```sh
+python -m scripts.migrate_sqlite_to_postgres path/to/omega.sqlite3 --postgres-dsn "$OMEGA_DATABASE_URL"
+```
+
+Скрипт создаёт схему миграцией и копирует Job с сохранением идентификаторов,
+состояний и ошибок. После переноса запустите приложение с тем же DSN и проверьте
+тестовую Job запросом `GET /jobs/{job_id}` с токеном её владельца. В целевой базе
+можно проверить число строк командой `SELECT count(*) FROM jobs;`.

@@ -1,22 +1,24 @@
 """HTTP API for Omega Rooms. Domain decisions remain in Dispatcher and Job."""
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Mapping
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .dispatcher import Dispatcher
+from .dispatcher import Dispatcher, correlation_id_context
 from .job import BookingRequest, DomainError, Error, error
 from .tools import RoomSearchResult, SearchRequest
 
 
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_request_logger = logging.getLogger("omega_rooms.api")
 
 
 def _error_body(reason: Error) -> dict[str, object]:
@@ -123,17 +125,22 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):
+        correlation_id = str(uuid4())
         content_length = request.headers.get("content-length")
         if content_length and content_length.isdecimal() and int(content_length) > 65536:
             reason = error("PAYLOAD_TOO_LARGE", "$", "Размер тела запроса превышает 64 КиБ")
-            return JSONResponse(_error_body(reason), status_code=413, headers={"Cache-Control": "no-store"})
+            response = JSONResponse(_error_body(reason), status_code=413, headers={"Cache-Control": "no-store"})
+            response.headers["X-Correlation-ID"] = correlation_id
+            return response
         chunks: list[bytes] = []
         size = 0
         async for chunk in request.stream():
             size += len(chunk)
             if size > 65536:
                 reason = error("PAYLOAD_TOO_LARGE", "$", "Размер тела запроса превышает 64 КиБ")
-                return JSONResponse(_error_body(reason), status_code=413, headers={"Cache-Control": "no-store"})
+                response = JSONResponse(_error_body(reason), status_code=413, headers={"Cache-Control": "no-store"})
+                response.headers["X-Correlation-ID"] = correlation_id
+                return response
             chunks.append(chunk)
         body = b"".join(chunks)
         request._body = body
@@ -142,9 +149,24 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             return {"type": "http.request", "body": body, "more_body": False}
 
         request._receive = replay_body
-        response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        context_token = correlation_id_context.set(correlation_id)
+        try:
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Correlation-ID"] = correlation_id
+            job_id = getattr(request.state, "job_id", None)
+            if request.url.path.startswith("/jobs/"):
+                job_id = job_id or request.url.path.split("/")[2]
+            _request_logger.info(json.dumps({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "level": "INFO", "event": "http.request.completed",
+                "correlation_id": correlation_id, "method": request.method,
+                "path": request.url.path, "status_code": response.status_code,
+                **({"job_id": job_id} if job_id else {}),
+            }))
+            return response
+        finally:
+            correlation_id_context.reset(context_token)
 
     @app.exception_handler(DomainError)
     async def domain_error_handler(request: Request, exc: DomainError):
@@ -217,6 +239,7 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
         job, created = await run_in_threadpool(
             dispatcher.book_with_status, "BookingTool", user, key, booking,
         )
+        request.state.job_id = str(job.id)
         status = 201 if created else 200
         return JSONResponse(
             _job_body(job), status_code=status,
@@ -230,7 +253,9 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             parsed_id = UUID(job_id)
         except ValueError:
             raise _bad_request("job_id", "Ожидается UUID") from None
-        return _job_body(dispatcher.get(user, parsed_id))
+        job = dispatcher.get(user, parsed_id)
+        request.state.job_id = str(job.id)
+        return _job_body(job)
 
     @app.post("/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str, request: Request):
@@ -239,6 +264,8 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
             parsed_id = UUID(job_id)
         except ValueError:
             raise _bad_request("job_id", "Ожидается UUID") from None
-        return _job_body(dispatcher.cancel(user, parsed_id))
+        job = dispatcher.cancel(user, parsed_id)
+        request.state.job_id = str(job.id)
+        return _job_body(job)
 
     return app
