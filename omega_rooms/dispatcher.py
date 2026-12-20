@@ -1,6 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Protocol, TypeVar
 from uuid import UUID
@@ -10,6 +11,7 @@ from .repository import Repository
 
 
 logger = logging.getLogger(__name__)
+correlation_id_context: ContextVar[str | None] = ContextVar("omega_rooms_correlation_id", default=None)
 
 
 Params = TypeVar("Params", contravariant=True)
@@ -152,6 +154,9 @@ def _log_job_event(
         "job_id": str(job_id),
         "operation": operation,
     }
+    correlation_id = correlation_id_context.get()
+    if correlation_id is not None:
+        record["correlation_id"] = correlation_id
     if outcome is not None:
         record["outcome"] = outcome
     if error_code is not None:
