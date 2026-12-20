@@ -7,7 +7,8 @@ info:
     Job — заявка на одну аудиторию и интервал; после подтверждения его id
     служит идентификатором брони. Интервалы полуоткрытые [start_at, end_at),
     сравнения времени выполняются в UTC. Соседние интервалы не конфликтуют.
-    Все ошибки, включая Job.error, имеют схему Error.
+    Ошибки, включая Job.error, имеют схему Error, кроме статуса неготовности
+    от /health/ready.
     Все ответы содержат Cache-Control: no-store, чтобы кеш не возвращал
     устаревшее состояние, результат поиска или ошибку.
     Максимальный размер тела любого запроса — 65536 байт (64 КиБ), включая
@@ -52,6 +53,47 @@ tags:
   - name: Jobs
     description: Создание, состояние и отмена собственной брони.
 paths:
+  /health/live:
+    get:
+      operationId: liveness
+      summary: Проверить, отвечает ли приложение
+      description: Не обращается к хранилищу.
+      security: []
+      responses:
+        '200':
+          description: Приложение отвечает.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [alive]}
+  /health/ready:
+    get:
+      operationId: readiness
+      summary: Проверить готовность принимать работу
+      description: Проверяет обязательное хранилище при каждом запросе.
+      security: []
+      responses:
+        '200':
+          description: Хранилище доступно.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ready]}
+        '503':
+          description: Хранилище недоступно или проверка не настроена.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [not_ready]}
   /rooms/search:
     post:
       tags: [Rooms]

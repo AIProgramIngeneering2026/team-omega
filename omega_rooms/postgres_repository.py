@@ -32,6 +32,16 @@ class PostgresRepository(InMemoryRepository):
         with psycopg.connect(self.dsn, row_factory=dict_row) as connection:
             yield connection
 
+    def is_ready(self) -> bool:
+        """Check that the Job table is accessible through a fresh connection."""
+        try:
+            with psycopg.connect(self.dsn, connect_timeout=2) as db:
+                db.execute("SET LOCAL statement_timeout = '2s'")
+                db.execute("SELECT 1 FROM jobs LIMIT 1")
+        except psycopg.Error:
+            return False
+        return True
+
     def _migrate(self):
         migration = Path(__file__).parent / "migrations" / "001_postgres.sql"
         with self._connect() as db:
