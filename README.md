@@ -130,3 +130,112 @@ python -m scripts.migrate_sqlite_to_postgres path/to/omega.sqlite3 --postgres-ds
 состояний и ошибок. После переноса запустите приложение с тем же DSN и проверьте
 тестовую Job запросом `GET /jobs/{job_id}` с токеном её владельца. В целевой базе
 можно проверить число строк командой `SELECT count(*) FROM jobs;`.
+
+### Проверки состояния сервиса (7.3)
+
+Обе проверки доступны без токена и не кешируются:
+
+| Маршрут | Правило |
+|---|---|
+| `GET /health/live` | `200 {"status":"alive"}`, если приложение отвечает. База не проверяется. |
+| `GET /health/ready` | `200 {"status":"ready"}`, если хранилище доступно. При ошибке БД или без настроенной проверки — `503 {"status":"not_ready"}`. |
+
+Для PostgreSQL передайте проверку от того же репозитория, который обслуживает
+заявки: `create_app(dispatcher, token_owners, readiness_check=repository.is_ready)`.
+Readiness при каждом запросе открывает новое соединение и проверяет доступность
+таблицы `jobs`. Ошибка подключения или SQL не раскрывается в ответе.
+
+#### Проверка с PostgreSQL
+
+Из корня репозитория запустите тестовую БД и приложение в первом терминале
+(команды для PowerShell, пароль только для локального теста):
+
+```powershell
+python -m pip install -r requirements.txt
+docker run --name omega-p73-db -e POSTGRES_PASSWORD=omega-demo-password -e POSTGRES_DB=omega -p 127.0.0.1:55473:5432 -d postgres:17
+docker exec omega-p73-db pg_isready -h 127.0.0.1 -U postgres -d omega
+# Если БД ещё запускается, повторите pg_isready до accepting connections.
+$env:OMEGA_DATABASE_URL = 'postgresql://postgres:omega-demo-password@127.0.0.1:55473/omega'
+@'
+import os
+import uvicorn
+from omega_rooms.api import create_app
+from omega_rooms.dispatcher import Dispatcher, Registry
+from omega_rooms.postgres_repository import PostgresRepository
+from omega_rooms.repository import Room
+from omega_rooms.tools import BookingTool, InMemorySchedule
+
+repository = PostgresRepository(os.environ['OMEGA_DATABASE_URL'], [Room('A-301', 'A-301', 30, ())])
+booking = BookingTool(repository, InMemorySchedule())
+dispatcher = Dispatcher(repository, Registry([booking]))
+app = create_app(dispatcher, {}, readiness_check=repository.is_ready)
+uvicorn.run(app, host='127.0.0.1', port=8073)
+'@ | python -B -
+```
+
+Во втором терминале, оставляя Uvicorn запущенным:
+
+```powershell
+curl.exe -i http://127.0.0.1:8073/health/ready
+docker stop omega-p73-db
+curl.exe -i http://127.0.0.1:8073/health/ready
+curl.exe -i http://127.0.0.1:8073/health/live
+docker start omega-p73-db
+curl.exe -i http://127.0.0.1:8073/health/ready
+# При 503 сразу после запуска БД повторите последний запрос до 200.
+```
+
+Результат прогона на PostgreSQL 17.11 с одним процессом Uvicorn (PID 15400):
+
+| Состояние PostgreSQL | Маршрут | Ответ |
+|---|---|---|
+| Работает | `/health/ready` | `200 {"status":"ready"}` |
+| Остановлен | `/health/ready` | `503 {"status":"not_ready"}` |
+| Остановлен | `/health/live` | `200 {"status":"alive"}` |
+| Снова принимает соединения | `/health/ready` | `200 {"status":"ready"}` |
+
+После проверки остановите Uvicorn через `Ctrl+C` и удалите тестовую БД:
+`docker rm -f -v omega-p73-db`.
+
+### Запуск после клонирования
+
+Требуется Docker с Compose v2. В Compose описаны API и PostgreSQL; приложение
+ждёт успешной проверки БД перед запуском. Конфигурация для локального запуска
+задана значениями по умолчанию в `compose.yaml`. Файл `.env.example` показывает
+все доступные переменные; для локальной настройки можно скопировать его в `.env`.
+В `.env` находятся только демонстрационные значения — не используйте их вне
+локальной разработки и не коммитьте собственные секреты.
+
+Из корня репозитория одна команда собирает приложение и запускает его вместе с
+PostgreSQL:
+
+```sh
+docker compose up --build -d --wait
+```
+
+Проверьте готовность API и БД:
+
+```sh
+docker compose ps
+curl -i http://127.0.0.1:8000/health/ready
+curl -i http://127.0.0.1:8000/health/live
+```
+
+Обе проверки должны вернуть `200`; readiness отвечает `503`, пока PostgreSQL
+недоступен. В локальной конфигурации демонстрационный Bearer-токен —
+`local-demo-token`.
+
+Тесты можно запустить в контейнере приложения:
+
+```sh
+docker compose exec app python -B -m unittest discover -s tests -v
+```
+
+Остановите приложение и БД, сохранив данные в именованном томе:
+
+```sh
+docker compose down
+```
+
+Для удаления также и локальных данных PostgreSQL выполните
+`docker compose down --volumes`.

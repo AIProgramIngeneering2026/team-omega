@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Mapping
+from typing import Callable, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request
@@ -119,8 +119,13 @@ def _string(body: dict[str, object], field: str, maximum: int, *, nonempty: bool
     return value
 
 
-def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastAPI:
-    """Build an API app around an existing dispatcher and pre-issued bearer tokens."""
+def create_app(
+    dispatcher: Dispatcher,
+    token_owners: Mapping[str, str],
+    *,
+    readiness_check: Callable[[], bool] | None = None,
+) -> FastAPI:
+    """Build an API app with pre-issued bearer tokens and an optional storage probe."""
     app = FastAPI(title="Omega Rooms API", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
@@ -194,6 +199,16 @@ def create_app(dispatcher: Dispatcher, token_owners: Mapping[str, str]) -> FastA
         if result is None:
             raise DomainError(error("UNAUTHORIZED", "Authorization", "Передайте действительный Bearer-токен"))
         return result
+
+    @app.get("/health/live")
+    async def liveness():
+        return {"status": "alive"}
+
+    @app.get("/health/ready")
+    def readiness():
+        if readiness_check is not None and readiness_check():
+            return JSONResponse({"status": "ready"})
+        return JSONResponse({"status": "not_ready"}, status_code=503)
 
     @app.post("/rooms/search")
     async def search_rooms(request: Request):
