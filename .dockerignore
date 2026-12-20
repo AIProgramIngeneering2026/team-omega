@@ -1,0 +1,5 @@
+.git
+.env
+.coverage
+__pycache__/
+*.py[cod]
