@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from uuid import UUID
 
+from .advice import AdviceDecision, AdviceEvidence, AdviceProposal, DecisionChoice, JobAdvice
 from .job import BookingRequest, DomainError, Error, ErrorDetail, Interval, Job, JobState, error
 from .repository import InMemoryRepository, Room
 
@@ -30,6 +31,7 @@ class SQLiteRepository(InMemoryRepository):
     def _connect(self):
         connection = sqlite3.connect(self.database, timeout=10, isolation_level=None)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
         try:
             yield connection
         finally:
@@ -37,8 +39,10 @@ class SQLiteRepository(InMemoryRepository):
 
     def _migrate(self):
         with self._connect() as db:
-            migration = Path(__file__).parent / "migrations" / "001_initial.sql"
-            db.executescript(migration.read_text(encoding="utf-8"))
+            migrations = Path(__file__).parent / "migrations"
+            migration_files = [migrations / "001_initial.sql"] + sorted(migrations.glob("0[0-9][0-9]_sqlite.sql"))
+            for migration in migration_files:
+                db.executescript(migration.read_text(encoding="utf-8"))
 
     def _decode(self, row):
         reason = json.loads(row["error_json"]) if row["error_json"] else None
@@ -50,6 +54,24 @@ class SQLiteRepository(InMemoryRepository):
         with self._connect() as db:
             self._jobs = {UUID(row["id"]): self._decode(row) for row in db.execute("SELECT * FROM jobs")}
             self._keys = {(j.owner_id, j.idempotency_key): j.id for j in self._jobs.values()}
+            self._advice = {
+                UUID(row["job_id"]): self._decode_advice(row)
+                for row in db.execute("SELECT * FROM job_advice")
+            }
+
+    def _decode_advice(self, row):
+        evidence = json.loads(row["evidence_json"])
+        decision = None
+        if row["decision"] is not None:
+            decision = AdviceDecision(
+                DecisionChoice(row["decision"]), row["decision_comment"],
+                datetime.fromisoformat(row["decided_at"]),
+            )
+        return JobAdvice(
+            UUID(row["id"]), UUID(row["job_id"]), row["action"], row["reason"],
+            tuple(AdviceEvidence(**item) for item in evidence), row["confidence"],
+            datetime.fromisoformat(row["created_at"]), decision,
+        )
 
     def _persist(self, db, jobs):
         for j in jobs:
@@ -61,13 +83,34 @@ class SQLiteRepository(InMemoryRepository):
                  j.request.end_at, j.state.value, j.interval.start.isoformat() if j.interval else None,
                  j.interval.end.isoformat() if j.interval else None, e))
 
+    def _persist_advice(self, db):
+        for advice in self._advice.values():
+            decision = advice.decision
+            db.execute("""INSERT INTO job_advice
+                (id, job_id, action, reason, evidence_json, confidence, created_at,
+                 decision, decision_comment, decided_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
+                decision=excluded.decision, decision_comment=excluded.decision_comment,
+                decided_at=excluded.decided_at""",
+                (str(advice.id), str(advice.job_id), advice.action, advice.reason,
+                 json.dumps([item.__dict__ for item in advice.evidence], separators=(",", ":")),
+                 advice.confidence, advice.created_at.isoformat(),
+                 decision.choice.value if decision else None,
+                 decision.comment if decision else None,
+                 decision.decided_at.isoformat() if decision else None))
+
     def _write(self, method, *args):
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._jobs = {UUID(r["id"]): self._decode(r) for r in db.execute("SELECT * FROM jobs")}
             self._keys = {(j.owner_id, j.idempotency_key): j.id for j in self._jobs.values()}
+            self._advice = {
+                UUID(r["job_id"]): self._decode_advice(r)
+                for r in db.execute("SELECT * FROM job_advice")
+            }
             result = method(*args)
             self._persist(db, self._jobs.values())
+            self._persist_advice(db)
             db.commit()
             return result
 
@@ -82,4 +125,14 @@ class SQLiteRepository(InMemoryRepository):
     def busy_rooms(self, *args):
         self._load()
         return super().busy_rooms(*args)
+
+    def create_advice(self, *args): return self._write(super().create_advice, *args)
+    def decide_advice(self, *args): return self._write(super().decide_advice, *args)
+
+    def get_advice(self, job_id):
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM job_advice WHERE job_id = ?", (str(job_id),)).fetchone()
+            if row is None:
+                raise DomainError(error("ADVICE_NOT_FOUND", "job_id", "Совет для Job не найден"))
+            return self._decode_advice(row)
 
