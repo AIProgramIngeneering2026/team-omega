@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from threading import Lock
 from typing import Callable, Iterable, Protocol
 from uuid import UUID, uuid4
 
+from .advice import AdviceDecision, AdviceProposal, DecisionChoice, JobAdvice
 from .job import BookingRequest, DomainError, Error, Interval, Job, JobState, error
 
 
@@ -34,6 +35,14 @@ class Repository(Protocol):
     def rooms(self) -> tuple[Room, ...]: ...
     def busy_rooms(self, room_ids: set[str], interval: Interval) -> set[str]: ...
     def confirm(self, job_id: UUID, interval: Interval) -> Job: ...
+    def create_advice(
+        self, job_id: UUID, proposal: AdviceProposal, clock: Callable[[], datetime],
+    ) -> JobAdvice: ...
+    def get_advice(self, job_id: UUID) -> JobAdvice: ...
+    def decide_advice(
+        self, advice_id: UUID, choice: DecisionChoice, comment: str,
+        clock: Callable[[], datetime],
+    ) -> JobAdvice: ...
 
 
 class InMemoryRepository:
@@ -41,6 +50,7 @@ class InMemoryRepository:
         self._lock = Lock()
         self._rooms = tuple(rooms)
         self._jobs = {job.id: job for job in saved_jobs}
+        self._advice: dict[UUID, JobAdvice] = {}
         self._keys = {(job.owner_id, job.idempotency_key): job.id for job in self._jobs.values()}
         self._active: set[UUID] = set()
 
@@ -153,3 +163,78 @@ class InMemoryRepository:
             and job.request.room_id in room_ids
             and job.interval.overlaps(interval)
         }
+
+    def create_advice(
+        self, job_id: UUID, proposal: AdviceProposal, clock: Callable[[], datetime],
+    ) -> JobAdvice:
+        with self._lock:
+            existing = self._advice.get(job_id)
+            if existing is not None:
+                return existing
+
+            job = self._get(job_id)
+            if job.state in (JobState.CREATED, JobState.CHECKING):
+                raise DomainError(error(
+                    "JOB_NOT_FINISHED", "job_id", "Совет можно сохранить только для завершённого Job",
+                ))
+            if (
+                not proposal.action.strip() or not proposal.reason.strip() or not proposal.evidence
+                or any(not item.field.strip() or not isinstance(item.value, str) for item in proposal.evidence)
+            ):
+                raise DomainError(error(
+                    "INVALID_ADVICE", "advice", "Совет должен содержать действие, обоснование и evidence",
+                ))
+            if not 0 <= proposal.confidence <= 1:
+                raise DomainError(error(
+                    "INVALID_ADVICE", "confidence", "Уверенность должна быть от 0 до 1",
+                ))
+
+            created_at = clock()
+            if created_at.utcoffset() is None:
+                raise ValueError("Advice timestamps must include a timezone")
+            created_at = created_at.astimezone(timezone.utc)
+            advice = JobAdvice(
+                id=uuid4(), job_id=job_id, action=proposal.action, reason=proposal.reason,
+                evidence=proposal.evidence, confidence=proposal.confidence, created_at=created_at,
+            )
+            self._advice[job_id] = advice
+            return advice
+
+    def get_advice(self, job_id: UUID) -> JobAdvice:
+        with self._lock:
+            advice = self._advice.get(job_id)
+            if advice is None:
+                raise DomainError(error("ADVICE_NOT_FOUND", "job_id", "Совет для Job не найден"))
+            return advice
+
+    def decide_advice(
+        self, advice_id: UUID, choice: DecisionChoice, comment: str,
+        clock: Callable[[], datetime],
+    ) -> JobAdvice:
+        with self._lock:
+            advice = next((item for item in self._advice.values() if item.id == advice_id), None)
+            if advice is None:
+                raise DomainError(error("ADVICE_NOT_FOUND", "advice_id", "Совет не найден"))
+            if not comment.strip():
+                raise DomainError(error(
+                    "INVALID_ADVICE_DECISION", "comment", "Комментарий оператора не должен быть пустым",
+                ))
+            if advice.decision is not None:
+                if advice.decision.choice == choice and advice.decision.comment == comment:
+                    return advice
+                raise DomainError(error(
+                    "ADVICE_DECISION_CONFLICT", "decision", "Решение по совету уже сохранено",
+                ))
+
+            choice = DecisionChoice(choice)
+            decided_at = clock()
+            if decided_at.utcoffset() is None:
+                raise ValueError("Advice timestamps must include a timezone")
+            decided_at = decided_at.astimezone(timezone.utc)
+            updated = JobAdvice(
+                id=advice.id, job_id=advice.job_id, action=advice.action, reason=advice.reason,
+                evidence=advice.evidence, confidence=advice.confidence, created_at=advice.created_at,
+                decision=AdviceDecision(choice, comment, decided_at),
+            )
+            self._advice[advice.job_id] = updated
+            return updated

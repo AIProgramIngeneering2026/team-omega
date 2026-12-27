@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .advice import AdviceDecision, AdviceEvidence, AdviceProposal, DecisionChoice, JobAdvice
 from .job import BookingRequest, DomainError, Error, ErrorDetail, Interval, Job, JobState, error
 from .repository import InMemoryRepository, Room
 
@@ -43,11 +44,16 @@ class PostgresRepository(InMemoryRepository):
         return True
 
     def _migrate(self):
-        migration = Path(__file__).parent / "migrations" / "001_postgres.sql"
+        migrations = Path(__file__).parent / "migrations"
+        migration_files = [migrations / "001_postgres.sql"] + sorted(
+            migration for migration in migrations.glob("0[0-9][0-9]_postgres.sql")
+            if migration.name != "001_postgres.sql"
+        )
         with self._connect() as db:
-            for statement in migration.read_text(encoding="utf-8").split(";"):
-                if statement.strip():
-                    db.execute(statement)
+            for migration in migration_files:
+                for statement in migration.read_text(encoding="utf-8").split(";"):
+                    if statement.strip():
+                        db.execute(statement)
 
     def _decode(self, row):
         reason = row["error_json"]
@@ -61,6 +67,30 @@ class PostgresRepository(InMemoryRepository):
         with self._connect() as db:
             self._jobs = {UUID(str(row["id"])): self._decode(row) for row in db.execute("SELECT * FROM jobs").fetchall()}
             self._keys = {(job.owner_id, job.idempotency_key): job.id for job in self._jobs.values()}
+            self._advice = {
+                UUID(str(row["job_id"])): self._decode_advice(row)
+                for row in db.execute("SELECT * FROM job_advice").fetchall()
+            }
+
+    def _decode_advice(self, row):
+        evidence = row["evidence_json"]
+        if isinstance(evidence, str):
+            evidence = json.loads(evidence)
+        created_at = row["created_at"]
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at)
+        decision = None
+        if row["decision"] is not None:
+            decided_at = row["decided_at"]
+            if isinstance(decided_at, str):
+                decided_at = datetime.fromisoformat(decided_at)
+            decision = AdviceDecision(
+                DecisionChoice(row["decision"]), row["decision_comment"], decided_at,
+            )
+        return JobAdvice(
+            UUID(str(row["id"])), UUID(str(row["job_id"])), row["action"], row["reason"],
+            tuple(AdviceEvidence(**item) for item in evidence), row["confidence"], created_at, decision,
+        )
 
     def _persist(self, db, jobs):
         for job in jobs:
@@ -78,14 +108,33 @@ class PostgresRepository(InMemoryRepository):
                  job.interval.start.isoformat() if job.interval else None,
                  job.interval.end.isoformat() if job.interval else None, reason))
 
+    def _persist_advice(self, db):
+        for advice in self._advice.values():
+            decision = advice.decision
+            db.execute("""INSERT INTO job_advice
+                (id, job_id, action, reason, evidence_json, confidence, created_at,
+                 decision, decision_comment, decided_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (job_id) DO UPDATE SET
+                decision=EXCLUDED.decision, decision_comment=EXCLUDED.decision_comment,
+                decided_at=EXCLUDED.decided_at""",
+                (advice.id, advice.job_id, advice.action, advice.reason,
+                 Jsonb([item.__dict__ for item in advice.evidence]), advice.confidence,
+                 advice.created_at, decision.choice.value if decision else None,
+                 decision.comment if decision else None, decision.decided_at if decision else None))
+
     def _write(self, method, *args):
         with self._connect() as db:
             # Serialize state transitions across application processes.
             db.execute("SELECT pg_advisory_xact_lock(7242026)")
             self._jobs = {UUID(str(row["id"])): self._decode(row) for row in db.execute("SELECT * FROM jobs").fetchall()}
             self._keys = {(job.owner_id, job.idempotency_key): job.id for job in self._jobs.values()}
+            self._advice = {
+                UUID(str(row["job_id"])): self._decode_advice(row)
+                for row in db.execute("SELECT * FROM job_advice").fetchall()
+            }
             result = method(*args)
             self._persist(db, self._jobs.values())
+            self._persist_advice(db)
             return result
 
     def claim(self, *args): return self._write(super().claim, *args)
@@ -100,3 +149,13 @@ class PostgresRepository(InMemoryRepository):
     def busy_rooms(self, room_ids: set[str], interval: Interval) -> set[str]:
         self._load()
         return super().busy_rooms(room_ids, interval)
+
+    def create_advice(self, *args): return self._write(super().create_advice, *args)
+    def decide_advice(self, *args): return self._write(super().decide_advice, *args)
+
+    def get_advice(self, job_id):
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM job_advice WHERE job_id = %s", (job_id,)).fetchone()
+            if row is None:
+                raise DomainError(error("ADVICE_NOT_FOUND", "job_id", "Совет для Job не найден"))
+            return self._decode_advice(row)
